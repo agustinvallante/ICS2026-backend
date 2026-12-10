@@ -56,7 +56,10 @@ jobs:
 
       - name: Start SQL Server for integration tests
         run: |
-          export MSSQL_SA_PASSWORD="Aa1!$(openssl rand -hex 16)"
+          # Generate a password for this runner and satisfy SQL Server's complexity policy.
+          sql_password_entropy=$(openssl rand -hex 24)
+          printf -v MSSQL_SA_PASSWORD 'Aa1!%s' "$sql_password_entropy"
+          export MSSQL_SA_PASSWORD
           echo "::add-mask::$MSSQL_SA_PASSWORD"
           docker run --detach --rm --name tp5-sqlserver \
             --publish 127.0.0.1:1433:1433 --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD \
