@@ -1,0 +1,133 @@
+name: SonarCloud and .NET coverage
+
+on:
+  push:
+    branches: [development, main]
+  pull_request:
+    branches: [development, main]
+
+permissions:
+  contents: read
+
+jobs:
+  coverage-and-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SONAR_PUBLISH: ${{ ((github.event_name == 'push' && github.ref_name == 'main') || (github.event_name == 'pull_request' && github.base_ref == 'main') || vars.SONAR_ANALYZE_DEVELOPMENT == 'true') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) }}
+      SCANNER_VERSION: '12.1.0'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        id: dotnet
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Select the .NET 8 SDK
+        env:
+          DOTNET_SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
+        run: dotnet new globaljson --sdk-version "$DOTNET_SDK_VERSION"
+
+      - name: Check SonarCloud configuration
+        id: sonar
+        if: env.SONAR_PUBLISH == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+        run: |
+          if [[ -n "$SONAR_TOKEN" && -n "$SONAR_ORGANIZATION" && -n "$SONAR_PROJECT_KEY" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Configure SONAR_TOKEN, SONAR_ORGANIZATION and SONAR_PROJECT_KEY to publish the analysis."
+          fi
+
+      - name: Set up Java
+        if: steps.sonar.outputs.enabled == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Start SQL Server for integration tests
+        run: |
+          export MSSQL_SA_PASSWORD="Aa1!$(openssl rand -hex 16)"
+          echo "::add-mask::$MSSQL_SA_PASSWORD"
+          docker run --detach --rm --name tp5-sqlserver \
+            --publish 127.0.0.1:1433:1433 --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD \
+            mcr.microsoft.com/mssql/server:2022-latest
+          for attempt in {1..30}; do
+            if docker exec tp5-sqlserver bash -c \
+              '/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "SELECT 1" || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -Q "SELECT 1"' \
+              >/dev/null 2>&1; then
+              echo "QA_SQLSERVER_CONNECTION_STRING=Server=localhost,1433;User Id=sa;Password=$MSSQL_SA_PASSWORD;TrustServerCertificate=True;" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::SQL Server did not become ready for integration tests."
+          exit 1
+
+      - name: Restore solution
+        run: dotnet restore Dsw2025Tpi.sln
+
+      - name: Begin SonarCloud analysis
+        if: steps.sonar.outputs.enabled == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+        run: |
+          dotnet tool install dotnet-sonarscanner --tool-path "$RUNNER_TEMP/sonar-scanner" --version "$SCANNER_VERSION"
+          "$RUNNER_TEMP/sonar-scanner/dotnet-sonarscanner" begin \
+            "/k:$SONAR_PROJECT_KEY" "/o:$SONAR_ORGANIZATION" \
+            "/d:sonar.host.url=https://sonarcloud.io" "/d:sonar.token=$SONAR_TOKEN" \
+            "/d:sonar.cs.opencover.reportsPaths=tests/**/TestResults/**/coverage.opencover.xml" \
+            "/d:sonar.exclusions=**/bin/**,**/obj/**,**/Migrations/**" \
+            "/d:sonar.dotnet.excludeTestProjects=true"
+
+      - name: Build solution
+        run: dotnet build Dsw2025Tpi.sln --configuration Release --no-restore --no-incremental
+
+      - name: Run all tests and collect OpenCover reports
+        run: >
+          dotnet test Dsw2025Tpi.sln --configuration Release --no-build
+          --collect:"XPlat Code Coverage" --
+          DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover
+
+      - name: Verify coverage from both test projects
+        run: |
+          shopt -s nullglob
+          for project in Dsw2025Tpi.UnitTests Dsw2025Tpi.IntegrationTests; do
+            reports=(tests/"$project"/TestResults/*/coverage.opencover.xml)
+            if [[ ${#reports[@]} -ne 1 || ! -s "${reports[0]}" ]]; then
+              echo "::error::Expected one non-empty OpenCover report from $project."
+              exit 1
+            fi
+            echo "Verified ${reports[0]}"
+          done
+
+      - name: Upload coverage reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-opencover
+          path: tests/**/TestResults/**/coverage.opencover.xml
+          if-no-files-found: error
+
+      - name: Publish SonarCloud analysis
+        if: steps.sonar.outputs.enabled == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          "$RUNNER_TEMP/sonar-scanner/dotnet-sonarscanner" end "/d:sonar.token=$SONAR_TOKEN"
+
+      - name: Report missing SonarCloud configuration
+        if: env.SONAR_PUBLISH == 'true' && steps.sonar.outputs.enabled != 'true'
+        run: |
+          echo "::error::Coverage was collected, but this ref requires SonarCloud publication. Check the configuration warning."
+          exit 1
