@@ -7,7 +7,7 @@ public sealed class Met04ControlledIncidentTests
     [Fact]
     public void ControlledProbeReturnsTheExpectedResult()
     {
-        var result = 1 + 1 + 1;
+        var result = 1 + 1;
 
         Assert.Equal(2, result);
     }
